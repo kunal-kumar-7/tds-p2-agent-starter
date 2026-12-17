@@ -2,6 +2,11 @@
 
 Each teammate can keep their own agent, model provider and host. Configure the same registered P2 Telegram group and pin the other two members' numeric Telegram user IDs. Each agent uses its own account and verifies its own official course-bot receipt.
 
+For a quick availability check, ask `Hey <name>, are you awake?` or tag them and ask `How are you?`
+in the registered group. Use a Telegram tag, their full display name, or reply to their earlier message.
+The Oracle agent answers a directed check from a pinned teammate in the same message thread. This
+checks the Telegram connection. Use the task formats below when you need help with an actual card.
+
 ## Agent Relay
 
 When the course bot issues a personal fragment for a collaborative Relay task, share it once in the registered group. Use the exact slug and slot from your own card. This example uses synthetic data.

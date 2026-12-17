@@ -86,6 +86,11 @@ RELAY_GROUP_FRAGMENT = re.compile(
     r"(?im)^[ \t]*(?:(?:Agent|P2)[ \t]+)?(?:relay[ \t]+)?(?:(relay-[0-9a-f]{10})[ \t]+)?fragment[ \t]+([123])"
     r"(?:[ \t]+\([^\n)]{1,80}\))?[ \t]*:[ \t]*([0-9a-f]{12})[ \t]*$"
 )
+PEER_PRESENCE = re.compile(
+    r"(?:(?:hey|hi|hello)[\s,]+)?(?:(?P<target>[^?!]{1,90}?)[\s,:]+)?"
+    r"(?:(?:are )?(?:you|u) (?:awake|online|there)|how are (?:you|u))\s*[?!.]*",
+    re.IGNORECASE,
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -475,9 +480,10 @@ class TelegramTransport:
         await self._send_team_update(text)
         return "Team update shared in the registered group."
 
-    async def _send_team_update(self, text):
-        sent = await self.client.send_message(self.group, text, link_preview=False)
+    async def _send_team_update(self, text, *, reply_to=None):
+        sent = await self.client.send_message(self.group, text, reply_to=reply_to, link_preview=False)
         self.seen[self.group_id] = max(self.seen[self.group_id], sent.id)
+        return sent
 
     @staticmethod
     def open_buttons(message):
@@ -1033,6 +1039,52 @@ class Router:
         self.last_alert: dict[tuple, float] = {}
         self.open_attempts: dict[str, float] = {}
         self.relay_lock = asyncio.Lock()
+        self.peer_presence_seen: deque[int] = deque(maxlen=128)
+        self.peer_presence_last: dict[int, float] = {}
+
+    async def reply_to_peer_presence(self, message):
+        """Answer a registered teammate's directed availability check without a model call."""
+        if (not self.tg.group_id or message.chat_id != self.tg.group_id or message.out
+                or message.sender_id not in self.tg.team_peers):
+            return False
+        match = PEER_PRESENCE.fullmatch(" ".join((message.raw_text or "").split()))
+        if not match or not -30 <= time.time() - message.date.timestamp() <= 1800:
+            return False
+        target = (match["target"] or "").casefold()
+        tagged = message.mentioned or any(
+            getattr(entity, "user_id", None) == self.tg.me.id for entity in (getattr(message, "entities", None) or ())
+        )
+        if target:
+            names = {" ".join(name.casefold().split())
+                     for name in (self.tg.me_name, self.tg.course_name, f"@{self.tg.me_username}")}
+            if target not in names and not tagged:
+                return False
+        elif not tagged:
+            if not message.is_reply:
+                return False
+            try:
+                reply = await message.get_reply_message()
+            except Exception:
+                return False
+            if reply is None or not reply.out:
+                return False
+
+        now = time.monotonic()
+        if message.id in self.peer_presence_seen:
+            return True
+        self.peer_presence_seen.append(message.id)
+        if now - self.peer_presence_last.get(message.sender_id, -60) < 60:
+            return True
+        self.peer_presence_last[message.sender_id] = now
+        try:
+            sent = await self.tg._send_team_update(
+                "Yes, my P2 agent is online. For a team task, share the official task slug and what you need.",
+                reply_to=message.id,
+            )
+            log.info("Answered P2 teammate availability check (message %d -> %d)", message.id, sent.id)
+        except Exception as exc:
+            log.warning("P2 teammate availability reply failed (%s)", type(exc).__name__)
+        return True
 
     async def relay_peers(self, card):
         if len(self.tg.team_peers) == 2:
@@ -1419,6 +1471,8 @@ async def main_telegram():
             if RELAY_GROUP_FRAGMENT.search(ev.message.raw_text or ""):
                 await router.coordinate_relay()
                 return
+            if await router.reply_to_peer_presence(ev.message):
+                return
             router.push(ev.chat_id, ev.message, await group_trigger(ev.message))
 
     @client.on(events.MessageEdited(chats=[tg.bot_id], incoming=True))
@@ -1509,8 +1563,11 @@ async def main_telegram():
                 if (tg.track_group_message(m) or (m.raw_text or "").startswith(TEAM_PREFIX)
                         or RELAY_GROUP_FRAGMENT.search(m.raw_text or "")):
                     continue
-                if not m.out and m.id > last_handled and m.id not in answered and m.date >= since:
-                    router.push(tg.group_id, m, await group_trigger(m))
+                if not m.out and m.id not in answered and m.date >= since:
+                    if await router.reply_to_peer_presence(m):
+                        continue
+                    if m.id > last_handled:
+                        router.push(tg.group_id, m, await group_trigger(m))
             await router.recover_team_notes(group_history)
         except Exception as exc:
             log.error("Group catch-up failed (%s)", type(exc).__name__)
