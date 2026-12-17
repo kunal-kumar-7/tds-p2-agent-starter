@@ -13,7 +13,7 @@ from agent import (COURSE_DISCUSSIONS, Router, TelegramTransport, read_course_he
                    reconcile_bot_history, task_file, watch_course_releases)
 from course_email import course_events
 from public_fetch import fetch_public
-from task_tracking import TaskTracker
+from task_tracking import SubmissionBlocked, TaskTracker
 
 
 class AgentGuardTest(unittest.TestCase):
@@ -242,9 +242,75 @@ class AgentGuardTest(unittest.TestCase):
         router.push.assert_called_once_with(1, card, force=True)
         self.transport.client.send_message.assert_not_awaited()
 
+    def test_untagged_peer_request_resumes_only_a_real_collaborative_card(self):
+        now = datetime.now(timezone.utc)
+        card = SimpleNamespace(id=9, sender_id=1,
+                               raw_text="Agent: Team challenge\nWork as a team.\n/answer team-case ANSWER")
+        self.transport.tracker.observe(card.id, card.raw_text, message_time=now - timedelta(seconds=1))
+        self.transport.team_peers = frozenset({4, 5})
+        self.transport.client.get_messages = AsyncMock(return_value=card)
+        router = Router(self.transport, None)
+        router.push = Mock()
+        request = SimpleNamespace(id=20, date=now, sender_id=4, out=False,
+                                  raw_text="Task slug: team-case. Can you verify the totals?")
+        unknown = SimpleNamespace(**(vars(request) | {
+            "id": 21, "raw_text": "Task slug: tds-p2. Can you send the task description?",
+        }))
+        stranger = SimpleNamespace(**(vars(request) | {"id": 22, "sender_id": 100}))
+        unsafe = SimpleNamespace(**(vars(request) | {
+            "id": 23, "raw_text": "Task slug: team-case. API key: synthetic-secret",
+        }))
+        history = [unknown, stranger, unsafe, request]
+        self.transport.history = AsyncMock(return_value=history)
+        asyncio.run(router.recover_team_notes(history))
+        router.push.assert_called_once_with(self.transport.bot_id, card, force=True)
+        snapshot = asyncio.run(self.transport.team_exchange("team-case"))
+        self.assertIn('"request": "Can you verify the totals?"', snapshot)
+        self.assertNotIn("synthetic-secret", snapshot)
+        self.transport.client.send_message.assert_not_awaited()
+
+        task = self.transport.tracker.tasks["team-case"]
+        task.status = "accepted"
+        router.push.reset_mock()
+        result = SimpleNamespace(**(vars(request) | {
+            "id": 24, "raw_text": 'TDS Team v1 team-case result "Verified totals."',
+        }))
+        follow_up = SimpleNamespace(**(vars(request) | {"id": 25}))
+        with patch("agent.time.time", return_value=now.timestamp() + 124):
+            asyncio.run(router.recover_team_notes([result]))
+            router.push.assert_not_called()
+            asyncio.run(router.recover_team_notes([result, follow_up]))
+        router.push.assert_called_once_with(self.transport.bot_id, card, force=True)
+        with self.assertRaisesRegex(SubmissionBlocked, "already accepted"):
+            self.transport.tracker.begin_send("/answer team-case 42")
+
+    def test_unconfirmed_draft_stays_open_for_the_owner(self):
+        tracker = self.transport.tracker
+        start = datetime.now(timezone.utc) - timedelta(minutes=5)
+        tracker.observe(10, "Participation Guess 3\nChoose insurance.\n/answer participation-3 ANSWER", message_time=start)
+
+        def send(message_id):
+            pending = tracker.begin_send("/answer participation-3 650 50", approved_slug="participation-3",
+                                         approved_text="/answer participation-3 650 50")
+            tracker.finish_send(pending, message_id)
+
+        send(11)
+        tracker.observe(12, "Not submitted yet. Check your choice:", message_time=datetime.now(timezone.utc))
+        task = tracker.tasks["participation-3"]
+        self.assertEqual((task.status, task.submitted), ("open", False))
+        self.assertNotIn(task.message_id, tracker.recoverable_card_ids())
+        with self.assertRaisesRegex(SubmissionBlocked, "owner can confirm"):
+            tracker.begin_send("0")
+        send(13)
+        self.assertEqual(task.status, "submitted")
+        tracker.observe(14, "Draft (not submitted): 650 \u00b150.\n/answer participation-3 ANSWER",
+                        message_time=datetime.now(timezone.utc))
+        self.assertEqual((task.status, task.submitted), ("open", False))
+
     def test_generic_group_sends_cannot_forge_notes_or_grade_by_reply(self):
         self.transport.client.get_messages = AsyncMock(return_value=SimpleNamespace(sender_id=1))
         for text, reply_to in (("Updates\nTDS Team v1 team-case status \"ready\"", None),
+                               ("Task slug: team-case. Can you verify the totals?", None),
                                ("Agent Relay fragment 3: AAAAAAAAAAAA", None),
                                ("verified answer", 19)):
             result = asyncio.run(self.transport.send("group", text, reply_to=reply_to))

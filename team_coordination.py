@@ -13,6 +13,7 @@ import unicodedata
 
 
 TEAM_PREFIX = "TDS Team v1"
+TEAM_REQUEST_PREFIX = "task slug:"
 READINESS_TASK = "team-check"
 READINESS_WINDOW = 30 * 60
 SELF_TEST_MAX_AGE = 24 * 60 * 60
@@ -25,7 +26,8 @@ EVENT_MAX_AGE_SECONDS = 6 * 60 * 60
 FUTURE_SKEW_SECONDS = 60
 MAX_TELEGRAM_ID = 2**52 - 1
 TASK_SLUG = re.compile(r"[a-z0-9][a-z0-9_-]{0,59}", re.ASCII)
-EVENT_KINDS = frozenset({"status", "evidence", "result"})
+PLAIN_REQUEST = re.compile(r"Task slug:[ \t]*([a-z0-9][a-z0-9_-]{0,59})\.[ \t]+(.+)", re.ASCII | re.I)
+EVENT_KINDS = frozenset({"status", "request", "evidence", "result"})
 EVENT_STATUSES = frozenset({"ready", "working", "waiting", "blocked", "ready_to_submit", "submitted", "accepted"})
 ROLES = ("lead", "verify", "support")
 SENSITIVE_TEXT = re.compile(
@@ -99,6 +101,18 @@ def _valid_time(value):
     return type(value) in (int, float) and 0 < value < 2**53 and math.isfinite(value)
 
 
+def is_team_message(text):
+    return text.startswith(TEAM_PREFIX) or text.casefold().startswith(TEAM_REQUEST_PREFIX)
+
+
+def team_message_slug(text):
+    typed_prefix = TEAM_PREFIX + " "
+    if text.startswith(typed_prefix):
+        return text[len(typed_prefix):].partition(" ")[0]
+    match = PLAIN_REQUEST.fullmatch(text)
+    return match[1].lower() if match else ""
+
+
 def release_fingerprint(root):
     """Identify the deployed P2 source across Windows and Linux checkouts."""
     release = hashlib.sha256()
@@ -145,15 +159,20 @@ def decode_event(text, *, sender_id, message_id, sent_at, peer_ids, now, task_sl
     if not now - EVENT_MAX_AGE_SECONDS <= sent_at <= now + FUTURE_SKEW_SECONDS:
         return None
     prefix = TEAM_PREFIX + " "
-    if len(text) > MAX_WIRE_BYTES or not text.startswith(prefix) or "\n" in text or "\r" in text:
+    if len(text) > MAX_WIRE_BYTES or "\n" in text or "\r" in text:
         return None
     try:
         if len(text.encode("utf-8")) > MAX_WIRE_BYTES:
             return None
-        actual_task, kind, payload = text[len(prefix):].split(" ", 2)
+        if text.startswith(prefix):
+            actual_task, kind, payload = text[len(prefix):].split(" ", 2)
+            value = json.loads(payload)
+        elif plain := PLAIN_REQUEST.fullmatch(text):
+            actual_task, kind, value = plain[1].lower(), "request", plain[2]
+        else:
+            return None
         if actual_task != task_slug:
             return None
-        value = json.loads(payload)
         _validate_event(actual_task, kind, value, known_secrets)
     except (ValueError, RecursionError):
         return None

@@ -87,6 +87,7 @@ class TrackedTask:
     changes_message_id: int = 0
     status: str = "open"
     submitted: bool = False
+    draft: bool = False
     submission_ids: list[int] = field(default_factory=list)
     answer_hashes: list[str] = field(default_factory=list)
     last_send_at: float = 0
@@ -202,11 +203,17 @@ def deadline_from(text: str, message_time: float) -> float | None:
         return None
 
 
+# The insurance game keeps a draft until a check question is answered. A draft is not a submission.
+DRAFT_CARD = re.compile(r"(?im)^\s*Draft \(not submitted\)")
+
+
 def verdict_from(text: str) -> str | None:
     first = text.strip().lstrip("✅❌⚠️⛔🟢🔴 ")
     if re.match(r"(?:correct[.!\n]|correct$|guess recorded\s*:|answer (?:accepted|recorded|saved)\b|"
                 r"submission (?:accepted|recorded|received)\b)", first, re.I):
         return "accepted"
+    if re.match(r"not submitted yet\b", first, re.I):
+        return "draft"
     if re.match(r"(?:wrong|incorrect|invalid(?: answer)?|not quite)\b", first, re.I):
         return "wrong"
     if re.match(r"(?:too late|the deadline (?:has )?passed|submissions are closed)\b", first, re.I):
@@ -304,7 +311,7 @@ class TaskTracker:
             if deadline := deadline_from(description, seen_at):
                 task.deadline = task.deadline or deadline
             self._update_limit(task, message_id, description)
-            if status in {"attempted", "graded"} and message_id >= max(task.last_verdict_id, *task.submission_ids, 0):
+            if status in {"attempted", "graded"} and not task.draft and message_id >= max(task.last_verdict_id, *task.submission_ids, 0):
                 task.submitted = True
                 if task.status == "open" and not task.pending_hash:
                     task.status = "submitted"
@@ -338,6 +345,17 @@ class TaskTracker:
             if deadline is not None:
                 task.deadline = deadline
         self._update_limit(task, message_id, text)
+        if (DRAFT_CARD.search(text) and task.status == "submitted" and not task.pending_hash
+                and message_id > max(task.submission_ids, default=0)):
+            self._reopen_draft(task)
+
+    def _reopen_draft(self, task: TrackedTask):
+        """The bot holds only a draft: let the owner be reminded and approve the same answer again."""
+        task.status = "open"
+        task.submitted = False
+        task.draft = True
+        task.answer_hashes = task.answer_hashes[:-1]
+        task.alerted = False
 
     def _verdict_target(self, message_id: int, reply_to: int | None, seen_at: float) -> TrackedTask | None:
         if reply_to:
@@ -360,6 +378,12 @@ class TaskTracker:
         if task.status == "accepted" and result == "expired":
             return
         self._update_limit(task, message_id, text)
+        if result == "draft":
+            if task.status == "submitted":
+                self._reopen_draft(task)
+                task.last_verdict_id = message_id
+            return
+        task.draft = False
         task.status = result
         task.submitted |= result == "accepted"
         task.last_verdict_id = message_id
@@ -439,6 +463,10 @@ class TaskTracker:
         slug, answer = self._parse_submission(text, reply_to)
         if slug is None:
             stripped = text.strip()
+            # A bare number answers a draft's check question, which would lock the owner's choice.
+            if (approved_slug is None and re.fullmatch(r"\d+(?:\.\d+)?", stripped)
+                    and any(task.draft and task.status == "open" for task in self.tasks.values())):
+                raise SubmissionBlocked("A draft is waiting for the owner. Only the owner can confirm it.")
             if (reply_to or ANSWER_HEAD.match(stripped)
                     or TEST_HEAD.match(stripped) and not TEST_REQUEST.fullmatch(stripped)):
                 raise SubmissionBlocked("The referenced question is unknown. Open its course bot card first.")
@@ -487,6 +515,7 @@ class TaskTracker:
 
     def _record_send(self, task: TrackedTask, digest: str, message_id: int, sent_at: float):
         task.submitted = True
+        task.draft = False
         task.proposed_answer = ""
         task.proposal_reason = ""
         task.proposed_at = 0
@@ -587,7 +616,7 @@ class TaskTracker:
         return True
 
     def _retryable(self, task: TrackedTask, checked_at: float) -> bool:
-        return bool(task.message_id and task.status in ("open", "wrong")
+        return bool(task.message_id and task.status in ("open", "wrong") and not task.draft
                     and not (RELAY_SLUG.fullmatch(task.slug) and task.title == "Agent Relay")
                     and (not task.owner_required or not (task.submitted or task.proposed_answer))
                     and checked_at < (task.deadline or task.question_at + UNKNOWN_DEADLINE_WINDOW))
@@ -628,14 +657,15 @@ class TaskTracker:
             self._save()
 
     @staticmethod
-    def team_can_wake(task, now):
+    def team_can_wake(task, now, *, for_request=False):
+        available = task.status in {"open", "wrong"} or (for_request and task.status == "accepted")
         return (task.team_task and task.message_id is not None and not RELAY_SLUG.fullmatch(task.slug)
-                and task.status in {"open", "wrong"} and not task.pending_hash and not task.proposed_answer
+                and available and not task.pending_hash and not task.proposed_answer
                 and now < (task.deadline or task.question_at + UNKNOWN_DEADLINE_WINDOW)
                 and task.team_wakeups < 4 and now >= task.last_team_wake_at + 120)
 
-    def wake_team_task(self, task, note_id, now):
-        if note_id <= task.last_team_note_id or not self.team_can_wake(task, now):
+    def wake_team_task(self, task, note_id, now, *, for_request=False):
+        if note_id <= task.last_team_note_id or not self.team_can_wake(task, now, for_request=for_request):
             return False
         task.team_wakeups += 1
         task.last_team_wake_at = now
