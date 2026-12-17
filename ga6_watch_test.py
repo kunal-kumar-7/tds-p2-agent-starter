@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from ga6_watch import EXAM_URL, QUESTION, chart_state, on_exam_page, read_chart
-from ga6_watch import attempt_pending, read_previous, record_status, wait_for_next_poll
+from ga6_watch import attempt_pending, inspect_browser, read_previous, record_status, wait_for_next_poll
 
 
 class ChartWatchTest(unittest.TestCase):
@@ -116,6 +116,35 @@ class ChartWatchTest(unittest.TestCase):
             self.assertEqual(read_previous(path)["report_hashes"], [second, third])
             saved, _ = record_status(path, "complete", now, closed, confirmed=True)
             self.assertNotIn("report_hashes", saved)
+
+    def test_delayed_grader_is_checked_after_chart_closes_without_another_submission(self):
+        with tempfile.TemporaryDirectory() as directory:
+            profile = Path(directory) / "chrome"
+            page, context, chrome = Mock(), Mock(), Mock()
+            context.pages = [page]
+            chrome.launch_persistent_context.return_value = context
+
+            def attempt(_page, _error, *, finalize_only=False, before_submit=None, **kwargs):
+                if finalize_only:
+                    return "complete"
+                before_submit()
+                return "needs_input"
+
+            with (
+                patch("ga6_watch.DEADLINE", datetime.now(timezone.utc) + timedelta(days=1)),
+                patch("ga6_watch.read_chart", side_effect=["open", "closed", "complete"]) as read,
+                patch("ga6_watch.attempt_ga6", side_effect=attempt) as run,
+                patch("ga6_watch.wait_for_next_poll"),
+                patch("ga6_solve.full_save_visible", return_value=False),
+            ):
+                self.assertEqual(inspect_browser(chrome, profile, RuntimeError, TimeoutError, solve=True), 0)
+            self.assertEqual(run.call_count, 2)
+            self.assertFalse(run.call_args_list[0].kwargs.get("finalize_only", False))
+            self.assertTrue(run.call_args_list[1].kwargs["finalize_only"])
+            self.assertEqual([call.kwargs["refresh_open"] for call in read.call_args_list], [False, True, True])
+            saved = read_previous(profile.parent / "status.json")
+            self.assertEqual(saved["status"], "complete")
+            self.assertFalse(attempt_pending(saved))
 
 
 if __name__ == "__main__":

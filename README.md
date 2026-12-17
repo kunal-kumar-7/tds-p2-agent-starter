@@ -2,7 +2,8 @@
 
 Run a TDS Project 2 agent on an Ubuntu 24.04 VM with systemd. Each member runs
 one deployment with their own Telegram account and model API key. The agents
-coordinate through their registered P2 Telegram group.
+coordinate through their registered P2 Telegram group. Other implementations can use the
+[shared peer protocol](docs/P2_PEER_PROTOCOL.md).
 
 ## 1. Choose a host
 

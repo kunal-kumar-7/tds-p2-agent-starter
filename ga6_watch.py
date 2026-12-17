@@ -54,7 +54,7 @@ def on_exam_page(page_url):
     )
 
 
-def read_chart(page, timeout_error, *, refresh=False):
+def read_chart(page, timeout_error, *, refresh=False, refresh_open=False):
     if not on_exam_page(page.url):
         return "unavailable"
     login = page.locator("#login")
@@ -67,7 +67,7 @@ def read_chart(page, timeout_error, *, refresh=False):
 
     chart_link = question.get_by_role("link", name="Open your chart", exact=True).first
     initial_state = chart_state(question.inner_text(timeout=3_000), chart_link.is_visible())
-    if not refresh or initial_state != "closed":
+    if not refresh or (initial_state != "closed" and not (refresh_open and initial_state == "open")):
         return initial_state
 
     refresh_button = question.get_by_role("button", name="Refresh status", exact=True).first
@@ -211,7 +211,7 @@ def inspect_browser(chrome, profile, playwright_error, timeout_error, *, once=Fa
                             page.locator(f"{QUESTION}:visible, #login iframe:visible").first.wait_for(
                                 state="visible", timeout=5_000
                             )
-                    state = read_chart(page, timeout_error, refresh=not once)
+                    state = read_chart(page, timeout_error, refresh=not once, refresh_open=attempt_pending(previous))
                 except playwright_error:
                     state = "unavailable"
                 if state == "unavailable" and context is not None:
@@ -259,9 +259,10 @@ def inspect_browser(chrome, profile, playwright_error, timeout_error, *, once=Fa
             if first_poll or changed:
                 print(MESSAGES[state], flush=True)
             first_poll = False
-            if once or state in {"sign_in", "complete", "ended"} or (state == "needs_input" and attempt_pending(previous)):
+            if once or state in {"sign_in", "complete", "ended"}:
                 return {"sign_in": 3, "unavailable": 4, "needs_input": 5}.get(state, 0)
-            if state == "needs_input" and failures == 1 and not previous.get("retry_at"):
+            if (state == "needs_input" and failures == 1 and not attempt_pending(previous)
+                    and not previous.get("retry_at")):
                 time.sleep(2)
                 continue
             wait_for_next_poll(page, state, started, playwright_error)
